@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-poppins), "Poppins", sans-serif;
+
+  /* DFYCampaign Official Brand Palette */
+  --color-dfy-navy: #001850;
+  --color-dfy-navy-mid: #13255B;
+  --color-dfy-navy-soft: #2F4373;
+  --color-dfy-blue: #004DFF;
+  --color-dfy-blue-hover: #003ED1;
+  --color-dfy-sky: #AADEFF;
+  --color-dfy-cyan: #6EC1E4;
+  --color-dfy-gold: #EB9E25;
+  --color-dfy-green: #61CE70;
+  --color-dfy-bg: #F2F5FD;
+  --color-dfy-surface: #F8FAFF;
+  --color-dfy-tint: #ECF2FB;
+  --color-dfy-border: #CFDAEB;
+  --color-dfy-muted: #616670;
+  --color-dfy-subtle: #7E879A;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-dfy-bg);
+  color: var(--color-dfy-navy);
+}
