@@ -1,6 +1,8 @@
 export type GoogleAdsReportType = 'campaigns' | 'search_terms';
 
 export interface ParsedCampaignRow {
+  accountName?: string | null;
+  customerId?: string | null;
   campaignName: string;
   campaignStatus: string;
   campaignType: string;
@@ -20,6 +22,8 @@ export interface ParsedCampaignRow {
 }
 
 export interface ParsedSearchTermRow {
+  accountName?: string | null;
+  customerId?: string | null;
   searchTerm: string;
   matchType: string;
   addedExcluded: string;
@@ -36,10 +40,21 @@ export interface ParsedSearchTermRow {
   conversionValue: number;
 }
 
+export interface DetectedMccAccount {
+  key: string;
+  accountName: string;
+  customerId: string;
+  rowCount: number;
+  totalCost: number;
+  totalConversions: number;
+}
+
 export interface ParsedGoogleAdsReport {
   reportType: GoogleAdsReportType;
   reportTitle: string | null;
   dateRangeLabel: string | null;
+  isMccReport: boolean;
+  detectedAccounts: DetectedMccAccount[];
   rowCount: number;
   skippedSummaryRows: number;
   campaigns: ParsedCampaignRow[];
@@ -51,6 +66,26 @@ export interface ParsedGoogleAdsReport {
     conversions: number;
     conversionValue: number;
   };
+}
+
+export function normalizeCustomerId(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned === '--' || cleaned.toLowerCase() === 'n/a') return '';
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6)}`;
+  }
+  return cleaned;
+}
+
+export function makeMccAccountKey(
+  customerId: string | null | undefined,
+  accountName: string | null | undefined
+): string {
+  const cidDigits = (customerId ?? '').replace(/\D/g, '');
+  if (cidDigits.length >= 6) return `cid:${cidDigits}`;
+  return `name:${(accountName ?? '').trim().toLowerCase()}`;
 }
 
 function normalizeHeader(header: string): string {
@@ -120,11 +155,17 @@ function parseNullablePercent(raw: string | undefined): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-function findColumnIndex(headers: string[], candidates: string[]): number {
+function findExactColumnIndex(headers: string[], candidates: string[]): number {
   for (const candidate of candidates) {
-    const exact = headers.indexOf(candidate);
-    if (exact !== -1) return exact;
+    const idx = headers.indexOf(candidate);
+    if (idx !== -1) return idx;
   }
+  return -1;
+}
+
+function findColumnIndex(headers: string[], candidates: string[]): number {
+  const exact = findExactColumnIndex(headers, candidates);
+  if (exact !== -1) return exact;
   for (const candidate of candidates) {
     const partial = headers.findIndex((h) => h.startsWith(candidate));
     if (partial !== -1) return partial;
@@ -132,8 +173,9 @@ function findColumnIndex(headers: string[], candidates: string[]): number {
   return -1;
 }
 
-function isSummaryRow(firstCell: string): boolean {
-  const val = firstCell.trim().toLowerCase();
+function isSummaryRow(cell: string | undefined): boolean {
+  if (!cell) return false;
+  const val = cell.trim().toLowerCase();
   return (
     val.startsWith('total:') ||
     val === 'total' ||
@@ -188,6 +230,18 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
   const reportType: GoogleAdsReportType = isSearchTerms ? 'search_terms' : 'campaigns';
 
   const col = {
+    accountName: findExactColumnIndex(normalizedHeaders, [
+      'account name',
+      'account',
+      'client name',
+      'account descriptive name',
+    ]),
+    customerId: findExactColumnIndex(normalizedHeaders, [
+      'customer id',
+      'account id',
+      'client customer id',
+      'external customer id',
+    ]),
     campaign: findColumnIndex(normalizedHeaders, ['campaign']),
     campaignStatus: findColumnIndex(normalizedHeaders, ['campaign status', 'status']),
     campaignType: findColumnIndex(normalizedHeaders, ['campaign type', 'type']),
@@ -216,6 +270,9 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     searchLostIsRank: findColumnIndex(normalizedHeaders, ['search lost is (rank)']),
   };
 
+  const hasMccColumns = col.accountName !== -1 || col.customerId !== -1;
+  const detectedAccountMap = new Map<string, DetectedMccAccount>();
+
   const campaigns: ParsedCampaignRow[] = [];
   const searchTerms: ParsedSearchTermRow[] = [];
   let skippedSummaryRows = 0;
@@ -232,13 +289,21 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     const cells = parseDelimitedLine(rawLines[i], delimiter);
     if (cells.every((c) => !c)) continue;
 
-    const firstCell = cells[0] ?? '';
-    if (isSummaryRow(firstCell)) {
+    const get = (idx: number) => (idx >= 0 ? cells[idx] : undefined);
+
+    if (
+      isSummaryRow(cells[0]) ||
+      isSummaryRow(get(col.accountName)) ||
+      isSummaryRow(get(col.campaign)) ||
+      isSummaryRow(get(col.searchTerm))
+    ) {
       skippedSummaryRows++;
       continue;
     }
 
-    const get = (idx: number) => (idx >= 0 ? cells[idx] : undefined);
+    const rawAccountName = (get(col.accountName) ?? '').trim();
+    const accountName = rawAccountName && rawAccountName !== '--' ? rawAccountName : null;
+    const customerId = normalizeCustomerId(get(col.customerId)) || null;
 
     const impressions = Math.round(parseNumber(get(col.impressions)));
     const clicks = Math.round(parseNumber(get(col.clicks)));
@@ -260,15 +325,9 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     const costPerConversion =
       conversions > 0 ? (parsedCpa > 0 ? parsedCpa : Number((cost / conversions).toFixed(2))) : null;
 
-    totals.impressions += impressions;
-    totals.clicks += clicks;
-    totals.cost = Number((totals.cost + cost).toFixed(2));
-    totals.conversions = Number((totals.conversions + conversions).toFixed(2));
-    totals.conversionValue = Number((totals.conversionValue + conversionValue).toFixed(2));
-
     if (reportType === 'search_terms') {
       const searchTerm = (get(col.searchTerm) ?? '').trim();
-      if (!searchTerm || isSummaryRow(searchTerm)) {
+      if (!searchTerm) {
         skippedSummaryRows++;
         continue;
       }
@@ -277,6 +336,8 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
       const adGroupName = !rawAdGroup || rawAdGroup === '--' ? '' : rawAdGroup;
 
       searchTerms.push({
+        accountName,
+        customerId,
         searchTerm,
         matchType: (get(col.matchType) ?? 'Unknown').trim() || 'Unknown',
         addedExcluded: (get(col.addedExcluded) ?? 'None').trim() || 'None',
@@ -294,7 +355,7 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
       });
     } else {
       const campaignName = (get(col.campaign) ?? '').trim();
-      if (!campaignName || isSummaryRow(campaignName)) {
+      if (!campaignName) {
         skippedSummaryRows++;
         continue;
       }
@@ -302,6 +363,8 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
       const roas = cost > 0 && conversionValue > 0 ? Number((conversionValue / cost).toFixed(2)) : null;
 
       campaigns.push({
+        accountName,
+        customerId,
         campaignName,
         campaignStatus: (get(col.campaignStatus) ?? 'Unknown').trim(),
         campaignType: (get(col.campaignType) ?? 'Unknown').trim(),
@@ -320,12 +383,42 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
         searchLostIsRank: parseNullablePercent(get(col.searchLostIsRank)),
       });
     }
+
+    totals.impressions += impressions;
+    totals.clicks += clicks;
+    totals.cost = Number((totals.cost + cost).toFixed(2));
+    totals.conversions = Number((totals.conversions + conversions).toFixed(2));
+    totals.conversionValue = Number((totals.conversionValue + conversionValue).toFixed(2));
+
+    if (hasMccColumns && (accountName || customerId)) {
+      const key = makeMccAccountKey(customerId, accountName);
+      const existing = detectedAccountMap.get(key) ?? {
+        key,
+        accountName: accountName || `Account ${customerId}`,
+        customerId: customerId || '',
+        rowCount: 0,
+        totalCost: 0,
+        totalConversions: 0,
+      };
+      if (!existing.accountName && accountName) existing.accountName = accountName;
+      if (!existing.customerId && customerId) existing.customerId = customerId;
+      existing.rowCount += 1;
+      existing.totalCost = Number((existing.totalCost + cost).toFixed(2));
+      existing.totalConversions = Number((existing.totalConversions + conversions).toFixed(2));
+      detectedAccountMap.set(key, existing);
+    }
   }
+
+  const detectedAccounts = Array.from(detectedAccountMap.values()).sort(
+    (a, b) => b.totalCost - a.totalCost
+  );
 
   return {
     reportType,
     reportTitle,
     dateRangeLabel,
+    isMccReport: hasMccColumns && detectedAccounts.length > 0,
+    detectedAccounts,
     rowCount: reportType === 'campaigns' ? campaigns.length : searchTerms.length,
     skippedSummaryRows,
     campaigns,

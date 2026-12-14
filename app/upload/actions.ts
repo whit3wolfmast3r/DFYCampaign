@@ -2,78 +2,97 @@
 
 import { revalidatePath } from 'next/cache';
 import { createClient } from '@/lib/supabase/server';
-import { parseGoogleAdsCsv, type GoogleAdsReportType } from '@/lib/parsers/googleAdsCsv';
-import { runGoogleAdsAudit, type GeneratedAuditFinding } from '@/lib/audit/engine';
+import {
+  makeMccAccountKey,
+  normalizeCustomerId,
+  parseGoogleAdsCsv,
+  type GoogleAdsReportType,
+  type ParsedCampaignRow,
+  type ParsedSearchTermRow,
+} from '@/lib/parsers/googleAdsCsv';
+import {
+  auditCampaigns,
+  auditSearchTerms,
+  type GeneratedAuditFinding,
+} from '@/lib/audit/engine';
 
-export interface ImportActionResult {
-  ok: boolean;
-  error?: string;
-  summary?: {
-    importId: string;
-    accountId: string;
-    accountName: string;
-    reportType: GoogleAdsReportType;
-    fileName: string;
-    rowCount: number;
-    skippedSummaryRows: number;
-    totalCost: number;
-    totalClicks: number;
-    totalConversions: number;
-    findingsCount: number;
-    criticalCount: number;
-    warningCount: number;
-    opportunityCount: number;
-    estimatedImpact: number;
-    topFindings: GeneratedAuditFinding[];
-  };
+export interface UploadAccountOption {
+  id: string;
+  name: string;
+  customer_id: string;
+  monthly_budget: number;
+  target_cpa: number;
+  target_roas: number;
 }
 
-export interface CreateAccountResult {
-  ok: boolean;
-  error?: string;
-  account?: {
-    id: string;
-    name: string;
-    customer_id: string;
-    monthly_budget: number;
-    target_cpa: number;
-    target_roas: number;
-  };
+export interface ImportedAccountSummary {
+  accountId: string;
+  accountName: string;
+  customerId: string;
+  wasAutoCreated: boolean;
+  rowCount: number;
+  totalCost: number;
+  criticalCount: number;
+  warningCount: number;
+  opportunityCount: number;
+  estimatedImpact: number;
+  topFindings: GeneratedAuditFinding[];
 }
 
-async function insertInChunks<T extends Record<string, unknown>>(
+export interface ImportCsvActionResult {
+  ok: boolean;
+  error?: string;
+  isMccBulk?: boolean;
+  reportType?: GoogleAdsReportType;
+  fileName?: string;
+  totalRows?: number;
+  accountsProcessed?: ImportedAccountSummary[];
+  createdAccounts?: UploadAccountOption[];
+}
+
+function normalizeDigits(cid: string | null | undefined): string {
+  return (cid ?? '').replace(/\D/g, '');
+}
+
+async function insertInChunks(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  table: string,
-  rows: T[],
-  chunkSize = 500
+  table: 'campaign_metrics' | 'search_term_metrics' | 'audit_findings',
+  rows: Record<string, unknown>[],
+  chunkSize = 250
 ) {
   for (let i = 0; i < rows.length; i += chunkSize) {
-    const chunk = rows.slice(i, i + chunkSize);
-    const { error } = await supabase.from(table).insert(chunk);
+    const slice = rows.slice(i, i + chunkSize);
+    const { error } = await supabase.from(table).insert(slice);
     if (error) {
-      throw new Error(`Failed saving to ${table}: ${error.message}`);
+      throw new Error(`Failed inserting into ${table}: ${error.message}`);
     }
   }
 }
 
-export async function createClientAccount(formData: FormData): Promise<CreateAccountResult> {
+export async function createClientAccount(
+  formData: FormData
+): Promise<{ ok: boolean; account?: UploadAccountOption; error?: string }> {
   const supabase = await createClient();
   const {
     data: { user },
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return { ok: false, error: 'You must be signed in to add a client account.' };
+    return { ok: false, error: 'Session expired. Please sign in again.' };
   }
 
   const name = String(formData.get('name') ?? '').trim();
-  const customerId = String(formData.get('customer_id') ?? '').trim();
-  const monthlyBudget = Number.parseFloat(String(formData.get('monthly_budget') ?? '0')) || 0;
+  const rawCid = String(formData.get('customer_id') ?? '').trim();
+  const customerId = normalizeCustomerId(rawCid) || rawCid;
+  const monthlyBudget = Number.parseFloat(String(formData.get('monthly_budget') ?? '3000')) || 3000;
   const targetCpa = Number.parseFloat(String(formData.get('target_cpa') ?? '75')) || 75;
-  const targetRoas = Number.parseFloat(String(formData.get('target_roas') ?? '3')) || 3;
+  const targetRoas = Number.parseFloat(String(formData.get('target_roas') ?? '3')) || 3.0;
 
-  if (!name || !customerId) {
-    return { ok: false, error: 'Client Name and Google Ads Customer ID are required.' };
+  if (!name) {
+    return { ok: false, error: 'Client account name is required.' };
+  }
+  if (!customerId) {
+    return { ok: false, error: 'Google Ads Customer ID (e.g. 123-456-7890) is required.' };
   }
 
   const { data, error } = await supabase
@@ -88,20 +107,32 @@ export async function createClientAccount(formData: FormData): Promise<CreateAcc
     .select('id, name, customer_id, monthly_budget, target_cpa, target_roas')
     .single();
 
-  if (error) {
-    if (error.code === '23505') {
-      return { ok: false, error: `Customer ID "${customerId}" already exists.` };
-    }
-    return { ok: false, error: error.message };
+  if (error || !data) {
+    return { ok: false, error: error?.message ?? 'Could not create client account.' };
   }
 
   revalidatePath('/dashboard');
   revalidatePath('/upload');
 
-  return { ok: true, account: data };
+  return {
+    ok: true,
+    account: {
+      id: data.id,
+      name: data.name,
+      customer_id: data.customer_id,
+      monthly_budget: Number(data.monthly_budget ?? 3000),
+      target_cpa: Number(data.target_cpa ?? 75),
+      target_roas: Number(data.target_roas ?? 3),
+    },
+  };
 }
 
-export async function importGoogleAdsCsv(formData: FormData): Promise<ImportActionResult> {
+export async function importGoogleAdsCsv(input: {
+  accountId?: string;
+  forceSingleAccount?: boolean;
+  fileName: string;
+  rawCsv: string;
+}): Promise<ImportCsvActionResult> {
   const supabase = await createClient();
   const {
     data: { user },
@@ -111,179 +142,333 @@ export async function importGoogleAdsCsv(formData: FormData): Promise<ImportActi
     return { ok: false, error: 'Session expired. Please sign in again.' };
   }
 
-  const accountId = String(formData.get('accountId') ?? '').trim();
-  const file = formData.get('file');
-
-  if (!accountId) {
-    return { ok: false, error: 'Select a client account before importing.' };
-  }
-
-  if (!(file instanceof File) || file.size === 0) {
-    return { ok: false, error: 'Choose a valid Google Ads CSV file to upload.' };
-  }
-
-  const { data: account, error: accountError } = await supabase
-    .from('accounts')
-    .select('id, name, monthly_budget, target_cpa, target_roas')
-    .eq('id', accountId)
-    .single();
-
-  if (accountError || !account) {
-    return { ok: false, error: 'Selected client account could not be found.' };
-  }
-
   let parsed;
   try {
-    const rawText = await file.text();
-    parsed = parseGoogleAdsCsv(rawText);
+    parsed = parseGoogleAdsCsv(input.rawCsv);
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Unable to parse CSV file.',
+      error: err instanceof Error ? err.message : 'Could not parse CSV file.',
     };
   }
 
   if (parsed.rowCount === 0) {
-    return {
-      ok: false,
-      error: 'No campaign or search term rows were found after skipping summary lines.',
-    };
+    return { ok: false, error: 'No data rows found after header and summary cleanup.' };
   }
 
-  const findings = runGoogleAdsAudit(parsed, {
-    accountName: account.name,
-    monthlyBudget: Number(account.monthly_budget ?? 0),
-    targetCpa: Number(account.target_cpa ?? 75),
-    targetRoas: account.target_roas ? Number(account.target_roas) : null,
-  });
+  const { data: accountsData, error: accLoadErr } = await supabase
+    .from('accounts')
+    .select('id, name, customer_id, monthly_budget, target_cpa, target_roas');
 
-  // 1. Create parent import record
-  const { data: importRecord, error: importError } = await supabase
-    .from('data_imports')
-    .insert({
-      account_id: account.id,
-      report_type: parsed.reportType,
-      file_name: file.name,
-      report_title: parsed.reportTitle,
-      date_range_label: parsed.dateRangeLabel,
-      row_count: parsed.rowCount,
-      total_impressions: parsed.totals.impressions,
-      total_clicks: parsed.totals.clicks,
-      total_cost: parsed.totals.cost,
-      total_conversions: parsed.totals.conversions,
-      total_conversion_value: parsed.totals.conversionValue,
-      findings_count: findings.length,
-      uploaded_by: user.id,
-    })
-    .select('id')
-    .single();
-
-  if (importError || !importRecord) {
-    return {
-      ok: false,
-      error: `Failed to log import: ${importError?.message ?? 'Unknown error'}`,
-    };
+  if (accLoadErr) {
+    return { ok: false, error: accLoadErr.message };
   }
+
+  const existingAccounts: UploadAccountOption[] = (accountsData ?? []).map((a) => ({
+    id: a.id,
+    name: a.name,
+    customer_id: a.customer_id ?? '',
+    monthly_budget: Number(a.monthly_budget ?? 3000),
+    target_cpa: Number(a.target_cpa ?? 75),
+    target_roas: Number(a.target_roas ?? 3),
+  }));
+
+  const byCid = new Map<string, UploadAccountOption>();
+  const byName = new Map<string, UploadAccountOption>();
+  for (const acc of existingAccounts) {
+    const digits = normalizeDigits(acc.customer_id);
+    if (digits.length >= 6) byCid.set(digits, acc);
+    byName.set(acc.name.trim().toLowerCase(), acc);
+  }
+
+  const useMccBulk = parsed.isMccReport && !input.forceSingleAccount;
+
+  interface AccountSlice {
+    account: UploadAccountOption;
+    wasAutoCreated: boolean;
+    campaigns: ParsedCampaignRow[];
+    searchTerms: ParsedSearchTermRow[];
+  }
+
+  const slices: AccountSlice[] = [];
+  const createdAccounts: UploadAccountOption[] = [];
+
+  if (!useMccBulk) {
+    const selected = existingAccounts.find((a) => a.id === input.accountId);
+    if (!selected) {
+      return {
+        ok: false,
+        error: 'Select a client account before importing a single-account CSV.',
+      };
+    }
+
+    slices.push({
+      account: selected,
+      wasAutoCreated: false,
+      campaigns: parsed.campaigns,
+      searchTerms: parsed.searchTerms,
+    });
+  } else {
+    const groupedCampaigns = new Map<string, ParsedCampaignRow[]>();
+    const groupedTerms = new Map<string, ParsedSearchTermRow[]>();
+    const groupMeta = new Map<string, { accountName: string; customerId: string }>();
+
+    if (parsed.reportType === 'campaigns') {
+      for (const row of parsed.campaigns) {
+        const key = makeMccAccountKey(row.customerId, row.accountName);
+        if (!key || key === 'name:') continue;
+        const list = groupedCampaigns.get(key) ?? [];
+        list.push(row);
+        groupedCampaigns.set(key, list);
+
+        const prev = groupMeta.get(key) ?? { accountName: '', customerId: '' };
+        groupMeta.set(key, {
+          accountName: prev.accountName || row.accountName || '',
+          customerId: prev.customerId || row.customerId || '',
+        });
+      }
+    } else {
+      for (const row of parsed.searchTerms) {
+        const key = makeMccAccountKey(row.customerId, row.accountName);
+        if (!key || key === 'name:') continue;
+        const list = groupedTerms.get(key) ?? [];
+        list.push(row);
+        groupedTerms.set(key, list);
+
+        const prev = groupMeta.get(key) ?? { accountName: '', customerId: '' };
+        groupMeta.set(key, {
+          accountName: prev.accountName || row.accountName || '',
+          customerId: prev.customerId || row.customerId || '',
+        });
+      }
+    }
+
+    for (const [key, meta] of groupMeta.entries()) {
+      const cidDigits = normalizeDigits(meta.customerId);
+      const nameLower = meta.accountName.trim().toLowerCase();
+
+      let matched =
+        (cidDigits.length >= 6 ? byCid.get(cidDigits) : undefined) ??
+        (nameLower ? byName.get(nameLower) : undefined);
+
+      let wasAutoCreated = false;
+
+      if (!matched) {
+        const safeName = meta.accountName.trim() || `Account ${meta.customerId}`;
+        const safeCid =
+          normalizeCustomerId(meta.customerId) ||
+          `AUTO-${Date.now().toString().slice(-5)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+
+        const { data: inserted, error: createErr } = await supabase
+          .from('accounts')
+          .insert({
+            name: safeName,
+            customer_id: safeCid,
+            monthly_budget: 3000,
+            target_cpa: 75,
+            target_roas: 3.0,
+          })
+          .select('id, name, customer_id, monthly_budget, target_cpa, target_roas')
+          .single();
+
+        if (createErr || !inserted) {
+          return {
+            ok: false,
+            error: `Failed auto-creating client "${safeName}": ${createErr?.message ?? 'Unknown error'}`,
+          };
+        }
+
+        matched = {
+          id: inserted.id,
+          name: inserted.name,
+          customer_id: inserted.customer_id,
+          monthly_budget: Number(inserted.monthly_budget ?? 3000),
+          target_cpa: Number(inserted.target_cpa ?? 75),
+          target_roas: Number(inserted.target_roas ?? 3),
+        };
+
+        wasAutoCreated = true;
+        createdAccounts.push(matched);
+
+        const newDigits = normalizeDigits(matched.customer_id);
+        if (newDigits.length >= 6) byCid.set(newDigits, matched);
+        byName.set(matched.name.trim().toLowerCase(), matched);
+      }
+
+      slices.push({
+        account: matched,
+        wasAutoCreated,
+        campaigns: groupedCampaigns.get(key) ?? [],
+        searchTerms: groupedTerms.get(key) ?? [],
+      });
+    }
+  }
+
+  const accountsProcessed: ImportedAccountSummary[] = [];
 
   try {
-    // 2. Insert granular metric rows
-    if (parsed.reportType === 'campaigns') {
-      const campaignRows = parsed.campaigns.map((c) => ({
-        import_id: importRecord.id,
-        account_id: account.id,
-        campaign_name: c.campaignName,
-        campaign_status: c.campaignStatus,
-        campaign_type: c.campaignType,
-        impressions: c.impressions,
-        clicks: c.clicks,
-        ctr: c.ctr,
-        avg_cpc: c.avgCpc,
-        cost: c.cost,
-        conversions: c.conversions,
-        cost_per_conversion: c.costPerConversion,
-        conversion_rate: c.conversionRate,
-        conversion_value: c.conversionValue,
-        roas: c.roas,
-        search_impr_share: c.searchImprShare,
-        search_lost_is_budget: c.searchLostIsBudget,
-        search_lost_is_rank: c.searchLostIsRank,
-      }));
-      await insertInChunks(supabase, 'campaign_metrics', campaignRows);
-    } else {
-      const searchTermRows = parsed.searchTerms.map((t) => ({
-        import_id: importRecord.id,
-        account_id: account.id,
-        search_term: t.searchTerm,
-        match_type: t.matchType,
-        added_excluded: t.addedExcluded,
-        campaign_name: t.campaignName,
-        ad_group_name: t.adGroupName,
-        impressions: t.impressions,
-        clicks: t.clicks,
-        ctr: t.ctr,
-        avg_cpc: t.avgCpc,
-        cost: t.cost,
-        conversions: t.conversions,
-        cost_per_conversion: t.costPerConversion,
-        conversion_rate: t.conversionRate,
-        conversion_value: t.conversionValue,
-      }));
-      await insertInChunks(supabase, 'search_term_metrics', searchTermRows);
-    }
+    for (const slice of slices) {
+      const rows = parsed.reportType === 'campaigns' ? slice.campaigns : slice.searchTerms;
+      if (rows.length === 0) continue;
 
-    // 3. Save automated audit findings
-    if (findings.length > 0) {
-      const findingRows = findings.map((f) => ({
-        import_id: importRecord.id,
-        account_id: account.id,
-        severity: f.severity,
-        category: f.category,
-        title: f.title,
-        description: f.description,
-        recommended_action: f.recommendedAction,
-        entity_name: f.entityName,
-        estimated_monthly_impact: f.estimatedMonthlyImpact,
-        metric_value: f.metricValue,
-      }));
-      await insertInChunks(supabase, 'audit_findings', findingRows);
+      const totalCost = Number(rows.reduce((sum, r) => sum + r.cost, 0).toFixed(2));
+      const totalConversions = Number(rows.reduce((sum, r) => sum + r.conversions, 0).toFixed(2));
+      const totalConversionValue = Number(
+        rows.reduce((sum, r) => sum + r.conversionValue, 0).toFixed(2)
+      );
+
+      const ctx = {
+        accountName: slice.account.name,
+        monthlyBudget: slice.account.monthly_budget,
+        targetCpa: slice.account.target_cpa,
+        targetRoas: slice.account.target_roas,
+      };
+
+      const findings =
+        parsed.reportType === 'campaigns'
+          ? auditCampaigns(slice.campaigns, ctx, totalCost)
+          : auditSearchTerms(slice.searchTerms, ctx);
+
+      // Find prior imports of this same report type so we only replace matching open alerts
+      const { data: priorSameTypeImports } = await supabase
+        .from('data_imports')
+        .select('id')
+        .eq('account_id', slice.account.id)
+        .eq('report_type', parsed.reportType);
+
+      const { data: importRow, error: importErr } = await supabase
+        .from('data_imports')
+        .insert({
+          account_id: slice.account.id,
+          report_type: parsed.reportType,
+          file_name: input.fileName,
+          date_range_label: parsed.dateRangeLabel,
+          row_count: rows.length,
+          total_cost: totalCost,
+          total_conversions: totalConversions,
+          total_conversion_value: totalConversionValue,
+          findings_count: findings.length,
+        })
+        .select('id')
+        .single();
+
+      if (importErr || !importRow) {
+        throw new Error(
+          `Could not log import for ${slice.account.name}: ${importErr?.message ?? 'Unknown error'}`
+        );
+      }
+
+      if (parsed.reportType === 'campaigns') {
+        const campaignPayload: Record<string, unknown>[] = slice.campaigns.map((c) => ({
+          account_id: slice.account.id,
+          import_id: importRow.id,
+          campaign_name: c.campaignName,
+          campaign_status: c.campaignStatus,
+          campaign_type: c.campaignType,
+          impressions: c.impressions,
+          clicks: c.clicks,
+          ctr: c.ctr,
+          avg_cpc: c.avgCpc,
+          cost: c.cost,
+          conversions: c.conversions,
+          cost_per_conversion: c.costPerConversion,
+          conversion_rate: c.conversionRate,
+          conversion_value: c.conversionValue,
+          roas: c.roas,
+          search_impr_share: c.searchImprShare,
+          search_lost_is_budget: c.searchLostIsBudget,
+          search_lost_is_rank: c.searchLostIsRank,
+        }));
+        await insertInChunks(supabase, 'campaign_metrics', campaignPayload);
+      } else {
+        const searchTermPayload: Record<string, unknown>[] = slice.searchTerms.map((t) => ({
+          account_id: slice.account.id,
+          import_id: importRow.id,
+          search_term: t.searchTerm,
+          match_type: t.matchType,
+          added_excluded: t.addedExcluded,
+          campaign_name: t.campaignName,
+          ad_group_name: t.adGroupName,
+          impressions: t.impressions,
+          clicks: t.clicks,
+          ctr: t.ctr,
+          avg_cpc: t.avgCpc,
+          cost: t.cost,
+          conversions: t.conversions,
+          cost_per_conversion: t.costPerConversion,
+          conversion_rate: t.conversionRate,
+          conversion_value: t.conversionValue,
+        }));
+        await insertInChunks(supabase, 'search_term_metrics', searchTermPayload);
+      }
+
+      const priorIds = (priorSameTypeImports ?? []).map((r) => r.id);
+      if (priorIds.length > 0) {
+        await supabase
+          .from('audit_findings')
+          .delete()
+          .eq('account_id', slice.account.id)
+          .eq('status', 'open')
+          .in('import_id', priorIds);
+      }
+
+      if (findings.length > 0) {
+        const findingsPayload: Record<string, unknown>[] = findings.map((f) => ({
+          account_id: slice.account.id,
+          import_id: importRow.id,
+          severity: f.severity,
+          category: f.category,
+          title: f.title,
+          description: f.description,
+          recommended_action: f.recommendedAction,
+          entity_name: f.entityName,
+          estimated_monthly_impact: f.estimatedMonthlyImpact,
+          metric_value: f.metricValue,
+          status: 'open',
+        }));
+        await insertInChunks(supabase, 'audit_findings', findingsPayload);
+      }
+
+      const criticalCount = findings.filter((f) => f.severity === 'critical').length;
+      const warningCount = findings.filter((f) => f.severity === 'warning').length;
+      const opportunityCount = findings.filter((f) => f.severity === 'opportunity').length;
+      const estimatedImpact = Number(
+        findings.reduce((sum, f) => sum + f.estimatedMonthlyImpact, 0).toFixed(2)
+      );
+
+      accountsProcessed.push({
+        accountId: slice.account.id,
+        accountName: slice.account.name,
+        customerId: slice.account.customer_id,
+        wasAutoCreated: slice.wasAutoCreated,
+        rowCount: rows.length,
+        totalCost,
+        criticalCount,
+        warningCount,
+        opportunityCount,
+        estimatedImpact,
+        topFindings: findings.slice(0, 5),
+      });
+
+      revalidatePath(`/dashboard/${slice.account.id}`);
     }
   } catch (err) {
-    await supabase.from('data_imports').delete().eq('id', importRecord.id);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Database insert failed.',
+      error: err instanceof Error ? err.message : 'Unexpected database error during import.',
     };
   }
 
   revalidatePath('/dashboard');
   revalidatePath('/upload');
 
-  const criticalCount = findings.filter((f) => f.severity === 'critical').length;
-  const warningCount = findings.filter((f) => f.severity === 'warning').length;
-  const opportunityCount = findings.filter((f) => f.severity === 'opportunity').length;
-  const estimatedImpact = Number(
-    findings.reduce((sum, f) => sum + f.estimatedMonthlyImpact, 0).toFixed(2)
-  );
-
   return {
     ok: true,
-    summary: {
-      importId: importRecord.id,
-      accountId: account.id,
-      accountName: account.name,
-      reportType: parsed.reportType,
-      fileName: file.name,
-      rowCount: parsed.rowCount,
-      skippedSummaryRows: parsed.skippedSummaryRows,
-      totalCost: parsed.totals.cost,
-      totalClicks: parsed.totals.clicks,
-      totalConversions: parsed.totals.conversions,
-      findingsCount: findings.length,
-      criticalCount,
-      warningCount,
-      opportunityCount,
-      estimatedImpact,
-      topFindings: findings.slice(0, 6),
-    },
+    isMccBulk: useMccBulk,
+    reportType: parsed.reportType,
+    fileName: input.fileName,
+    totalRows: parsed.rowCount,
+    accountsProcessed: accountsProcessed.sort((a, b) => b.totalCost - a.totalCost),
+    createdAccounts,
   };
 }
