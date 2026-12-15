@@ -330,7 +330,7 @@ export default function CsvUploader({ initialAccounts }: CsvUploaderProps) {
               Drag &amp; drop a Google Ads CSV here, or click to browse
             </p>
             <p className="mt-1 text-xs text-dfy-muted">
-              Auto-detects Campaigns vs. Search Terms, strips Total rows, and auto-splits MCC exports containing Account Name / Customer ID.
+              Auto-detects Campaigns, Search Terms, and Keywords &amp; Quality Score, strips Total rows, and auto-splits MCC exports containing Account Name / Customer ID.
             </p>
           </div>
 
@@ -350,7 +350,9 @@ export default function CsvUploader({ initialAccounts }: CsvUploaderProps) {
                   <span className="rounded-full bg-dfy-navy px-2.5 py-0.5 text-[11px] font-semibold uppercase text-white">
                     {preview.reportType === 'campaigns'
                       ? 'Campaigns Report'
-                      : 'Search Terms Report'}
+                      : preview.reportType === 'search_terms'
+                        ? 'Search Terms Report'
+                        : 'Keywords & Quality Score'}
                   </span>
                   {preview.isMccReport && (
                     <span className="rounded-full bg-dfy-blue px-2.5 py-0.5 text-[11px] font-semibold uppercase text-white">
@@ -470,7 +472,13 @@ export default function CsvUploader({ initialAccounts }: CsvUploaderProps) {
                   : `Import Complete — ${result.accountsProcessed[0]?.accountName ?? 'Client'}`}
               </h2>
               <p className="mt-1 text-xs text-dfy-muted">
-                Saved {result.totalRows?.toLocaleString()} {result.reportType === 'campaigns' ? 'campaign' : 'search term'} rows from{' '}
+                Saved {result.totalRows?.toLocaleString()}{' '}
+                {result.reportType === 'campaigns'
+                  ? 'campaign'
+                  : result.reportType === 'search_terms'
+                    ? 'search term'
+                    : 'keyword'}{' '}
+                rows from{' '}
                 <strong className="text-dfy-navy">{result.fileName}</strong>
                 {totalResultStats.autoCreated > 0
                   ? ` · Auto-created ${totalResultStats.autoCreated} new client ${

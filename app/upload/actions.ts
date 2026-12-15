@@ -8,6 +8,7 @@ import {
   parseGoogleAdsCsv,
   type GoogleAdsReportType,
   type ParsedCampaignRow,
+  type ParsedKeywordRow,
   type ParsedSearchTermRow,
 } from '@/lib/parsers/googleAdsCsv';
 import {
@@ -15,6 +16,10 @@ import {
   auditSearchTerms,
   type GeneratedAuditFinding,
 } from '@/lib/audit/engine';
+import {
+  auditKeywords,
+  type KeywordAuditFinding,
+} from '@/lib/audit/keywordsEngine';
 
 export interface UploadAccountOption {
   id: string;
@@ -36,7 +41,7 @@ export interface ImportedAccountSummary {
   warningCount: number;
   opportunityCount: number;
   estimatedImpact: number;
-  topFindings: GeneratedAuditFinding[];
+  topFindings: Array<GeneratedAuditFinding | KeywordAuditFinding>;
 }
 
 export interface ImportCsvActionResult {
@@ -56,7 +61,7 @@ function normalizeDigits(cid: string | null | undefined): string {
 
 async function insertInChunks(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  table: 'campaign_metrics' | 'search_term_metrics' | 'audit_findings',
+  table: 'campaign_metrics' | 'search_term_metrics' | 'keyword_metrics' | 'audit_findings',
   rows: Record<string, unknown>[],
   chunkSize = 250
 ) {
@@ -188,6 +193,7 @@ export async function importGoogleAdsCsv(input: {
     wasAutoCreated: boolean;
     campaigns: ParsedCampaignRow[];
     searchTerms: ParsedSearchTermRow[];
+    keywords: ParsedKeywordRow[];
   }
 
   const slices: AccountSlice[] = [];
@@ -207,11 +213,25 @@ export async function importGoogleAdsCsv(input: {
       wasAutoCreated: false,
       campaigns: parsed.campaigns,
       searchTerms: parsed.searchTerms,
+      keywords: parsed.keywords,
     });
   } else {
     const groupedCampaigns = new Map<string, ParsedCampaignRow[]>();
     const groupedTerms = new Map<string, ParsedSearchTermRow[]>();
+    const groupedKeywords = new Map<string, ParsedKeywordRow[]>();
     const groupMeta = new Map<string, { accountName: string; customerId: string }>();
+
+    const recordMeta = (
+      key: string,
+      accountName: string | null | undefined,
+      customerId: string | null | undefined
+    ) => {
+      const prev = groupMeta.get(key) ?? { accountName: '', customerId: '' };
+      groupMeta.set(key, {
+        accountName: prev.accountName || accountName || '',
+        customerId: prev.customerId || customerId || '',
+      });
+    };
 
     if (parsed.reportType === 'campaigns') {
       for (const row of parsed.campaigns) {
@@ -220,26 +240,25 @@ export async function importGoogleAdsCsv(input: {
         const list = groupedCampaigns.get(key) ?? [];
         list.push(row);
         groupedCampaigns.set(key, list);
-
-        const prev = groupMeta.get(key) ?? { accountName: '', customerId: '' };
-        groupMeta.set(key, {
-          accountName: prev.accountName || row.accountName || '',
-          customerId: prev.customerId || row.customerId || '',
-        });
+        recordMeta(key, row.accountName, row.customerId);
       }
-    } else {
+    } else if (parsed.reportType === 'search_terms') {
       for (const row of parsed.searchTerms) {
         const key = makeMccAccountKey(row.customerId, row.accountName);
         if (!key || key === 'name:') continue;
         const list = groupedTerms.get(key) ?? [];
         list.push(row);
         groupedTerms.set(key, list);
-
-        const prev = groupMeta.get(key) ?? { accountName: '', customerId: '' };
-        groupMeta.set(key, {
-          accountName: prev.accountName || row.accountName || '',
-          customerId: prev.customerId || row.customerId || '',
-        });
+        recordMeta(key, row.accountName, row.customerId);
+      }
+    } else {
+      for (const row of parsed.keywords) {
+        const key = makeMccAccountKey(row.customerId, row.accountName);
+        if (!key || key === 'name:') continue;
+        const list = groupedKeywords.get(key) ?? [];
+        list.push(row);
+        groupedKeywords.set(key, list);
+        recordMeta(key, row.accountName, row.customerId);
       }
     }
 
@@ -300,6 +319,7 @@ export async function importGoogleAdsCsv(input: {
         wasAutoCreated,
         campaigns: groupedCampaigns.get(key) ?? [],
         searchTerms: groupedTerms.get(key) ?? [],
+        keywords: groupedKeywords.get(key) ?? [],
       });
     }
   }
@@ -308,7 +328,13 @@ export async function importGoogleAdsCsv(input: {
 
   try {
     for (const slice of slices) {
-      const rows = parsed.reportType === 'campaigns' ? slice.campaigns : slice.searchTerms;
+      const rows =
+        parsed.reportType === 'campaigns'
+          ? slice.campaigns
+          : parsed.reportType === 'search_terms'
+            ? slice.searchTerms
+            : slice.keywords;
+
       if (rows.length === 0) continue;
 
       const totalCost = Number(rows.reduce((sum, r) => sum + r.cost, 0).toFixed(2));
@@ -324,12 +350,13 @@ export async function importGoogleAdsCsv(input: {
         targetRoas: slice.account.target_roas,
       };
 
-      const findings =
+      const findings: Array<GeneratedAuditFinding | KeywordAuditFinding> =
         parsed.reportType === 'campaigns'
           ? auditCampaigns(slice.campaigns, ctx, totalCost)
-          : auditSearchTerms(slice.searchTerms, ctx);
+          : parsed.reportType === 'search_terms'
+            ? auditSearchTerms(slice.searchTerms, ctx)
+            : auditKeywords(slice.keywords, ctx);
 
-      // Find prior imports of this same report type so we only replace matching open alerts
       const { data: priorSameTypeImports } = await supabase
         .from('data_imports')
         .select('id')
@@ -380,7 +407,7 @@ export async function importGoogleAdsCsv(input: {
           search_lost_is_rank: c.searchLostIsRank,
         }));
         await insertInChunks(supabase, 'campaign_metrics', campaignPayload);
-      } else {
+      } else if (parsed.reportType === 'search_terms') {
         const searchTermPayload: Record<string, unknown>[] = slice.searchTerms.map((t) => ({
           account_id: slice.account.id,
           import_id: importRow.id,
@@ -400,6 +427,32 @@ export async function importGoogleAdsCsv(input: {
           conversion_value: t.conversionValue,
         }));
         await insertInChunks(supabase, 'search_term_metrics', searchTermPayload);
+      } else {
+        const keywordPayload: Record<string, unknown>[] = slice.keywords.map((k) => ({
+          account_id: slice.account.id,
+          import_id: importRow.id,
+          keyword: k.keyword,
+          match_type: k.matchType,
+          keyword_status: k.keywordStatus,
+          campaign_name: k.campaignName,
+          ad_group_name: k.adGroupName,
+          quality_score: k.qualityScore,
+          exp_ctr: k.expCtr,
+          ad_relevance: k.adRelevance,
+          landing_page_exp: k.landingPageExp,
+          impressions: k.impressions,
+          clicks: k.clicks,
+          ctr: k.ctr,
+          avg_cpc: k.avgCpc,
+          cost: k.cost,
+          conversions: k.conversions,
+          cost_per_conversion: k.costPerConversion,
+          conversion_rate: k.conversionRate,
+          conversion_value: k.conversionValue,
+          search_impr_share: k.searchImprShare,
+          search_lost_is_rank: k.searchLostIsRank,
+        }));
+        await insertInChunks(supabase, 'keyword_metrics', keywordPayload);
       }
 
       const priorIds = (priorSameTypeImports ?? []).map((r) => r.id);

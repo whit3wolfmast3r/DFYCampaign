@@ -1,4 +1,4 @@
-export type GoogleAdsReportType = 'campaigns' | 'search_terms';
+export type GoogleAdsReportType = 'campaigns' | 'search_terms' | 'keywords';
 
 export interface ParsedCampaignRow {
   accountName?: string | null;
@@ -40,6 +40,31 @@ export interface ParsedSearchTermRow {
   conversionValue: number;
 }
 
+export interface ParsedKeywordRow {
+  accountName?: string | null;
+  customerId?: string | null;
+  keyword: string;
+  matchType: string;
+  keywordStatus: string;
+  campaignName: string;
+  adGroupName: string;
+  qualityScore: number | null;
+  expCtr: string | null;
+  adRelevance: string | null;
+  landingPageExp: string | null;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  avgCpc: number;
+  cost: number;
+  conversions: number;
+  costPerConversion: number | null;
+  conversionRate: number;
+  conversionValue: number;
+  searchImprShare: number | null;
+  searchLostIsRank: number | null;
+}
+
 export interface DetectedMccAccount {
   key: string;
   accountName: string;
@@ -59,6 +84,7 @@ export interface ParsedGoogleAdsReport {
   skippedSummaryRows: number;
   campaigns: ParsedCampaignRow[];
   searchTerms: ParsedSearchTermRow[];
+  keywords: ParsedKeywordRow[];
   totals: {
     impressions: number;
     clicks: number;
@@ -155,6 +181,31 @@ function parseNullablePercent(raw: string | undefined): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function parseQualityScore(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned === '--' || cleaned === '-' || cleaned.toLowerCase() === 'n/a') {
+    return null;
+  }
+  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const score = Math.round(Number.parseFloat(match[1]));
+  return score >= 1 && score <= 10 ? score : null;
+}
+
+function parseQsComponent(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned === '--' || cleaned === '-' || cleaned.toLowerCase() === 'n/a') {
+    return null;
+  }
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('below')) return 'Below average';
+  if (lower.includes('above')) return 'Above average';
+  if (lower.includes('average')) return 'Average';
+  return cleaned;
+}
+
 function findExactColumnIndex(headers: string[], candidates: string[]): number {
   for (const candidate of candidates) {
     const idx = headers.indexOf(candidate);
@@ -192,7 +243,9 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     .filter((line) => line.length > 0);
 
   if (rawLines.length < 2) {
-    throw new Error('CSV appears empty. Export a Campaign or Search Terms report from Google Ads.');
+    throw new Error(
+      'CSV appears empty. Export a Campaigns, Search Terms, or Search Keywords report from Google Ads.'
+    );
   }
 
   let headerRowIndex = -1;
@@ -202,14 +255,19 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
   for (let i = 0; i < Math.min(rawLines.length, 10); i++) {
     const candidateDelimiter = detectDelimiter(rawLines[i]);
     const cols = parseDelimitedLine(rawLines[i], candidateDelimiter).map(normalizeHeader);
-    const hasCampaignOrTerm = cols.includes('campaign') || cols.includes('search term');
+    const hasEntityCol =
+      cols.includes('campaign') ||
+      cols.includes('search term') ||
+      cols.includes('keyword') ||
+      cols.includes('search keyword');
     const hasMetrics =
       cols.some((c) => c.startsWith('cost')) ||
       cols.includes('clicks') ||
       cols.includes('impr.') ||
-      cols.includes('impressions');
+      cols.includes('impressions') ||
+      cols.some((c) => c.startsWith('quality score'));
 
-    if (hasCampaignOrTerm && hasMetrics) {
+    if (hasEntityCol && hasMetrics) {
       headerRowIndex = i;
       delimiter = candidateDelimiter;
       normalizedHeaders = cols;
@@ -219,15 +277,24 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
 
   if (headerRowIndex === -1) {
     throw new Error(
-      'Could not find Google Ads headers. Expected columns like "Campaign" or "Search term" along with "Cost", "Clicks", and "Impr.".'
+      'Could not find Google Ads headers. Expected "Campaign", "Search term", or "Keyword" along with "Cost", "Clicks", and "Impr.".'
     );
   }
 
   const reportTitle = headerRowIndex >= 1 ? rawLines[0].replace(/^"|"$/g, '') : null;
   const dateRangeLabel = headerRowIndex >= 2 ? rawLines[1].replace(/^"|"$/g, '') : null;
 
+  // Always check Search Term before Keyword (Search Term reports can include a matched Keyword column)
   const isSearchTerms = normalizedHeaders.includes('search term');
-  const reportType: GoogleAdsReportType = isSearchTerms ? 'search_terms' : 'campaigns';
+  const isKeywords =
+    !isSearchTerms &&
+    (normalizedHeaders.includes('keyword') || normalizedHeaders.includes('search keyword'));
+
+  const reportType: GoogleAdsReportType = isSearchTerms
+    ? 'search_terms'
+    : isKeywords
+      ? 'keywords'
+      : 'campaigns';
 
   const col = {
     accountName: findExactColumnIndex(normalizedHeaders, [
@@ -246,13 +313,24 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     campaignStatus: findColumnIndex(normalizedHeaders, ['campaign status', 'status']),
     campaignType: findColumnIndex(normalizedHeaders, ['campaign type', 'type']),
     searchTerm: findColumnIndex(normalizedHeaders, ['search term']),
+    keyword: findExactColumnIndex(normalizedHeaders, ['search keyword', 'keyword']),
+    keywordStatus: findExactColumnIndex(normalizedHeaders, ['keyword status', 'status']),
     matchType: findColumnIndex(normalizedHeaders, [
       'search terms match type',
       'search term match type',
+      'keyword match type',
       'match type',
     ]),
     addedExcluded: findColumnIndex(normalizedHeaders, ['added/excluded', 'added / excluded']),
     adGroup: findColumnIndex(normalizedHeaders, ['ad group']),
+    qualityScore: findColumnIndex(normalizedHeaders, ['quality score', 'quality score (hist.)']),
+    expCtr: findColumnIndex(normalizedHeaders, ['exp. ctr', 'expected ctr', 'exp. ctr (hist.)']),
+    adRelevance: findColumnIndex(normalizedHeaders, ['ad relevance', 'ad relevance (hist.)']),
+    landingPageExp: findColumnIndex(normalizedHeaders, [
+      'landing page exp.',
+      'landing page experience',
+      'landing page exp. (hist.)',
+    ]),
     impressions: findColumnIndex(normalizedHeaders, ['impr.', 'impressions']),
     clicks: findColumnIndex(normalizedHeaders, ['clicks']),
     ctr: findColumnIndex(normalizedHeaders, ['ctr']),
@@ -261,7 +339,11 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     conversions: findColumnIndex(normalizedHeaders, ['conversions', 'conv.']),
     costPerConv: findColumnIndex(normalizedHeaders, ['cost / conv.', 'cost/conv.', 'cost / conv']),
     convRate: findColumnIndex(normalizedHeaders, ['conv. rate', 'conversion rate', 'all conv. rate']),
-    convValue: findColumnIndex(normalizedHeaders, ['conv. value', 'conversion value', 'all conv. value']),
+    convValue: findColumnIndex(normalizedHeaders, [
+      'conv. value',
+      'conversion value',
+      'all conv. value',
+    ]),
     searchImprShare: findColumnIndex(normalizedHeaders, ['search impr. share']),
     searchLostIsBudget: findColumnIndex(normalizedHeaders, [
       'search lost is (budget)',
@@ -275,6 +357,7 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
 
   const campaigns: ParsedCampaignRow[] = [];
   const searchTerms: ParsedSearchTermRow[] = [];
+  const keywords: ParsedKeywordRow[] = [];
   let skippedSummaryRows = 0;
 
   const totals = {
@@ -295,7 +378,8 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
       isSummaryRow(cells[0]) ||
       isSummaryRow(get(col.accountName)) ||
       isSummaryRow(get(col.campaign)) ||
-      isSummaryRow(get(col.searchTerm))
+      isSummaryRow(get(col.searchTerm)) ||
+      isSummaryRow(get(col.keyword))
     ) {
       skippedSummaryRows++;
       continue;
@@ -352,6 +436,40 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
         costPerConversion,
         conversionRate,
         conversionValue,
+      });
+    } else if (reportType === 'keywords') {
+      const keyword = (get(col.keyword) ?? '').trim();
+      if (!keyword || keyword === '--') {
+        skippedSummaryRows++;
+        continue;
+      }
+
+      const rawAdGroup = (get(col.adGroup) ?? '').trim();
+      const adGroupName = !rawAdGroup || rawAdGroup === '--' ? '' : rawAdGroup;
+
+      keywords.push({
+        accountName,
+        customerId,
+        keyword,
+        matchType: (get(col.matchType) ?? 'Unknown').trim() || 'Unknown',
+        keywordStatus: (get(col.keywordStatus) ?? 'Enabled').trim() || 'Enabled',
+        campaignName: (get(col.campaign) ?? 'Unknown Campaign').trim(),
+        adGroupName,
+        qualityScore: parseQualityScore(get(col.qualityScore)),
+        expCtr: parseQsComponent(get(col.expCtr)),
+        adRelevance: parseQsComponent(get(col.adRelevance)),
+        landingPageExp: parseQsComponent(get(col.landingPageExp)),
+        impressions,
+        clicks,
+        ctr,
+        avgCpc,
+        cost,
+        conversions,
+        costPerConversion,
+        conversionRate,
+        conversionValue,
+        searchImprShare: parseNullablePercent(get(col.searchImprShare)),
+        searchLostIsRank: parseNullablePercent(get(col.searchLostIsRank)),
       });
     } else {
       const campaignName = (get(col.campaign) ?? '').trim();
@@ -413,16 +531,24 @@ export function parseGoogleAdsCsv(rawText: string): ParsedGoogleAdsReport {
     (a, b) => b.totalCost - a.totalCost
   );
 
+  const rowCount =
+    reportType === 'campaigns'
+      ? campaigns.length
+      : reportType === 'search_terms'
+        ? searchTerms.length
+        : keywords.length;
+
   return {
     reportType,
     reportTitle,
     dateRangeLabel,
     isMccReport: hasMccColumns && detectedAccounts.length > 0,
     detectedAccounts,
-    rowCount: reportType === 'campaigns' ? campaigns.length : searchTerms.length,
+    rowCount,
     skippedSummaryRows,
     campaigns,
     searchTerms,
+    keywords,
     totals,
   };
 }
